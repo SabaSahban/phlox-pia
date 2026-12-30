@@ -2,11 +2,11 @@
 
 import uuid
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
 from server.api import auth, letter, patient
 from server.database.core.connection import get_db
 from server.database.repositories import encounter, users
@@ -66,8 +66,8 @@ def api(monkeypatch):
     identity_cache.invalidate()
 
 
-def _new_patient(**changes):
-    fields = {
+def _new_patient(**changes: Any) -> Patient:
+    fields: dict[str, Any] = {
         "name": "Example, Alice",
         "first_name": "Alice",
         "last_name": "Example",
@@ -87,8 +87,14 @@ def _new_patient(**changes):
 
 
 def _seed_patient(person, **changes):
-    as_user(person)
     record = _new_patient(**changes)
+    with get_db().transaction() as cursor:
+        cursor.execute("INSERT INTO patient_profiles (ur_number) VALUES (?)", (record.ur_number,))
+        cursor.execute(
+            "INSERT INTO patient_assignments (ur_number, clinician_id) VALUES (?, ?)",
+            (record.ur_number, person.id),
+        )
+    as_user(person)
     record.id = encounter.save_patient(record)
     set_current_user(None)
     return record

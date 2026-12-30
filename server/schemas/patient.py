@@ -3,6 +3,14 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+class PatientAssignment(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+
+    ur_number: str = Field(min_length=1)
+    clinician_id: int = Field(gt=0)
+    department: str = Field(min_length=1)
+
+
 class Patient(BaseModel):
     """
     Represents a patient's medical record with template support.

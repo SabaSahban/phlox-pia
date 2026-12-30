@@ -17,6 +17,12 @@ def _as(user_id: int, role: str = "clinician"):
 
 
 def _save(note_id_ur: str, user_id: int) -> int:
+    with get_db().transaction() as cursor:
+        cursor.execute("INSERT INTO patient_profiles (ur_number) VALUES (?)", (note_id_ur,))
+        cursor.execute(
+            "INSERT INTO patient_assignments (ur_number, clinician_id) VALUES (?, ?)",
+            (note_id_ur, user_id),
+        )
     _as(user_id)
     patient = Patient(
         name=f"Owner{user_id}",
