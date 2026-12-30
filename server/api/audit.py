@@ -62,6 +62,8 @@ def export_audit(format: str = Query("csv", pattern="^(csv|json)$")):
                 "client_ip",
                 "duration_ms",
                 "subject_ref",
+                "department",
+                "target_clinician_id",
             ],
         )
         writer.writeheader()

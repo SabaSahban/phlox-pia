@@ -4,7 +4,7 @@ Migration runner with savepoint-based transaction handling.
 
 import logging
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 def run_migrations(patient_db):

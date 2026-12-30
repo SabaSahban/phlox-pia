@@ -115,6 +115,220 @@ def test_audit_path_does_not_store_raw_patient_id(status):
     assert FAKE_PATIENT_ID not in row["path"]
 
 
+# --- 1b. Audit context for cross-department access -----------------------------
+
+FAKE_UR = "UR-AUDIT-DEPT-0001"
+
+
+def _acting_as(username: str):
+    """Middleware standing in for auth: sets request.state.user like the real one."""
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    class _SetUser(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            request.state.user = username
+            return await call_next(request)
+
+    return _SetUser
+
+
+def _note_app(username: str) -> FastAPI:
+    """Minimal app with /api/note routes, audited, acting as `username`.
+
+    Routes are mounted via include_router(prefix=...) like server.py does, so
+    the audited template must keep the /api/note prefix."""
+    from fastapi import APIRouter
+
+    router = APIRouter()
+
+    @router.get("/history")
+    def _history(ur_number: str):  # noqa: ARG001 - FastAPI needs the query param
+        return {"ok": True}
+
+    @router.get("/id/{id}")
+    def _note(id: int):  # noqa: A002, ARG001 - matches the real route signature
+        return {"ok": True}
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api/note")
+    app.add_middleware(_acting_as(username))  # inner: runs before _record
+    app.add_middleware(AuditMiddleware)
+    return app
+
+
+def _audit_rows_after(before: int) -> list[dict]:
+    flush_events_sync()
+    with get_db().read() as cursor:
+        cursor.execute("SELECT * FROM audit_log WHERE id > ? ORDER BY id", (before,))
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def _assert_no_raw_ids(row: dict, *raw: str) -> None:
+    leaks = [k for k, v in row.items() if v is not None and any(r in str(v) for r in raw)]
+    assert not leaks, f"raw patient identifier stored in audit columns: {leaks}"
+
+
+@pytest.fixture
+def dept_setup():
+    """Two clinicians; one assigned to FAKE_UR in cardiology. One encounter for FAKE_UR."""
+    import uuid
+
+    from server.database.repositories import users
+
+    assigned = "audit_dept_" + uuid.uuid4().hex[:8]
+    other = "audit_dept_" + uuid.uuid4().hex[:8]
+    assigned_id = users.create_user(assigned, role="clinician")
+    other_id = users.create_user(other, role="clinician")
+    with get_db().transaction() as cursor:
+        cursor.execute(
+            "INSERT INTO patient_profiles (ur_number) VALUES (?) ON CONFLICT DO NOTHING",
+            (FAKE_UR,),
+        )
+        cursor.execute(
+            "INSERT INTO patient_assignments (ur_number, clinician_id, department)"
+            " VALUES (?, ?, 'cardiology')",
+            (FAKE_UR, assigned_id),
+        )
+        cursor.execute("INSERT INTO encounters (ur_number) VALUES (?)", (FAKE_UR,))
+        note_id = cursor.lastrowid
+    yield {"assigned": assigned, "assigned_id": assigned_id, "other": other, "note_id": note_id}
+    with get_db().transaction() as cursor:
+        cursor.execute("DELETE FROM encounters WHERE ur_number = ?", (FAKE_UR,))
+        cursor.execute("DELETE FROM patient_profiles WHERE ur_number = ?", (FAKE_UR,))
+        cursor.execute("DELETE FROM users WHERE id IN (?, ?)", (assigned_id, other_id))
+
+
+def test_audit_query_string_ur_number_gets_subject_ref(dept_setup):
+    """Issue: /api/note/history?ur_number=... (also /consent, /search) was
+    audited with subject_ref NULL, so the access could not be traced to a
+    patient. The raw UR number must still never be stored."""
+    from server.database.repositories.audit import subject_ref
+
+    flush_events_sync()
+    before = _max_audit_id()
+    client = TestClient(_note_app(dept_setup["assigned"]))
+    assert client.get("/api/note/history", params={"ur_number": FAKE_UR}).status_code == 200
+
+    rows = _audit_rows_after(before)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["path"] == "/api/note/history"
+    assert row["subject_ref"] is not None
+    assert row["subject_ref"] == subject_ref({"ur_number": FAKE_UR})
+    _assert_no_raw_ids(row, FAKE_UR)
+
+
+def test_audit_records_department_of_assignment(dept_setup):
+    """Cross-department sharing: the audit row must say which department the
+    clinician accessed the patient for, via ?ur_number= and via a note route."""
+    note_id = dept_setup["note_id"]
+    flush_events_sync()
+    before = _max_audit_id()
+    client = TestClient(_note_app(dept_setup["assigned"]))
+    client.get("/api/note/history", params={"ur_number": FAKE_UR})
+    client.get(f"/api/note/id/{note_id}")
+
+    rows = _audit_rows_after(before)
+    assert [r["path"] for r in rows] == ["/api/note/history", "/api/note/id/{id}"]
+    assert [r["department"] for r in rows] == ["cardiology", "cardiology"]
+    for row in rows:
+        _assert_no_raw_ids(row, FAKE_UR, f"/{note_id}")
+
+
+def test_audit_department_null_without_assignment(dept_setup):
+    """No assignment (unassigned clinician, desktop/admin user) -> no department."""
+    flush_events_sync()
+    before = _max_audit_id()
+    TestClient(_note_app(dept_setup["other"])).get(
+        "/api/note/history", params={"ur_number": FAKE_UR}
+    )
+    TestClient(_note_app("local")).get("/api/note/history", params={"ur_number": FAKE_UR})
+
+    rows = _audit_rows_after(before)
+    assert len(rows) == 2
+    assert [r["department"] for r in rows] == [None, None]
+    # Still traceable to the patient even without a department.
+    assert all(r["subject_ref"] for r in rows)
+
+
+def test_audit_department_not_rewritten_by_reassignment(dept_setup):
+    """The department is captured at access time: reassigning the clinician
+    later must not change what earlier audit rows say."""
+    flush_events_sync()
+    before = _max_audit_id()
+    client = TestClient(_note_app(dept_setup["assigned"]))
+    client.get("/api/note/history", params={"ur_number": FAKE_UR})
+    flush_events_sync()
+    with get_db().transaction() as cursor:
+        cursor.execute(
+            "UPDATE patient_assignments SET department = 'oncology'"
+            " WHERE ur_number = ? AND clinician_id = ?",
+            (FAKE_UR, dept_setup["assigned_id"]),
+        )
+    client.get("/api/note/history", params={"ur_number": FAKE_UR})
+
+    rows = _audit_rows_after(before)
+    assert [r["department"] for r in rows] == ["cardiology", "oncology"]
+
+
+def test_audit_assignment_change_records_patient_doctor_department(dept_setup, monkeypatch):
+    """Issue: PUT /api/note/assignment (grants a clinician access to a patient)
+    carries its IDs in the body, so it was audited with no patient, doctor or
+    department, and patient_assignments keeps only the latest grant. Every grant
+    must be on record; the patient only as subject_ref, never raw."""
+    import uuid
+
+    from server import constants
+    from server.api import patient
+    from server.database.repositories import users
+    from server.database.repositories.audit import subject_ref
+    from server.utils.identity_cache import identity_cache
+
+    monkeypatch.setattr(constants, "IS_DOCKER", True)
+    monkeypatch.setattr(constants, "PHLOX_ALLOW_UNAUTHENTICATED", False)
+    identity_cache.invalidate()
+    admin = "audit_admin_" + uuid.uuid4().hex[:8]
+    admin_id = users.create_user(admin, role="admin")
+    token = users.create_session(admin_id)
+
+    app = FastAPI()
+    app.include_router(patient.router, prefix="/api/note")
+    app.add_middleware(LocalTokenMiddleware)
+    app.add_middleware(AuditMiddleware)
+
+    flush_events_sync()
+    before = _max_audit_id()
+    try:
+        with TestClient(app) as client:
+            for department in ("cardiology", "oncology"):
+                resp = client.put(
+                    "/api/note/assignment",
+                    json={
+                        "ur_number": FAKE_UR,
+                        "clinician_id": dept_setup["assigned_id"],
+                        "department": department,
+                    },
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                assert resp.status_code == 204
+        rows = _audit_rows_after(before)
+    finally:
+        identity_cache.invalidate()
+        with get_db().transaction() as cursor:
+            cursor.execute("DELETE FROM sessions WHERE user_id = ?", (admin_id,))
+            cursor.execute("DELETE FROM users WHERE id = ?", (admin_id,))
+
+    # Both grants are on record, not just the latest one.
+    assert [r["path"] for r in rows] == ["/api/note/assignment"] * 2
+    assert [r["actor"] for r in rows] == [admin, admin]
+    assert [r["department"] for r in rows] == ["cardiology", "oncology"]
+    assert [r["target_clinician_id"] for r in rows] == [dept_setup["assigned_id"]] * 2
+    # Traceable to the patient, by pseudonym only.
+    assert all(r["subject_ref"] == subject_ref({"ur_number": FAKE_UR}) for r in rows)
+    for row in rows:
+        _assert_no_raw_ids(row, FAKE_UR)
+
+
 # --- 2. Invalid desktop token --------------------------------------------------
 
 

@@ -56,12 +56,32 @@ def _is_live_audio_chunk(path: str) -> bool:
 UNMATCHED_ROUTE = "<unmatched>"
 
 
+def _with_include_prefix(route, path: str) -> str:
+    """Full route template, including the ``include_router`` prefix.
+
+    FastAPI (0.140+) puts the router's own route in ``scope["route"]``, whose
+    ``path_format`` lacks the prefix (``/id/{id}``, not ``/api/note/id/{id}``).
+    The route's regex matches the tail of the request path; whatever precedes
+    the leftmost match is the prefix. That part is a prefix of the literal
+    include prefix, so it never contains path-parameter values.
+    """
+    template = route.path_format
+    regex = getattr(route, "path_regex", None)
+    if regex is None or regex.match(path):
+        return template
+    for i in range(1, len(path)):
+        if path[i] == "/" and regex.match(path[i:]):
+            return path[:i] + template
+    return template
+
+
 def _route_info(request) -> tuple[str, dict]:
     """Return (route template, path params) for a request, never the raw path.
 
     After routing, FastAPI stores the matched route in ``scope["route"]``.
     Before routing (auth / rate-limit middlewares) we match against the app's
-    routes ourselves. Mounts are skipped: the static "/" mount matches anything.
+    routes ourselves. Mounts are skipped: the static "/" mount matches anything,
+    and so are included routers, which expose no template before routing.
     Unknown paths yield ``UNMATCHED_ROUTE`` so no raw identifiers are exposed.
     """
     from starlette.routing import Match
@@ -69,7 +89,8 @@ def _route_info(request) -> tuple[str, dict]:
     scope = request.scope
     route = scope.get("route")
     if route is not None and getattr(route, "path_format", None):
-        return route.path_format, dict(scope.get("path_params") or {})
+        template = _with_include_prefix(route, scope.get("path", ""))
+        return template, dict(scope.get("path_params") or {})
 
     app = scope.get("app")
     router = getattr(app, "router", None)
@@ -635,14 +656,39 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         return response
 
 
+_NOTE_ROUTE_PREFIX = "/api/note/"
+_NOTE_ID_PARAMS = ("id", "note_id")
+
+
+def _audit_patient(template: str, path_params: dict, query_params) -> tuple[str | None, int | None]:
+    """Which patient a request touches, for the audit department lookup.
+
+    Returns (ur_number, note_id). The UR number comes from the query string
+    (/api/note/history, /consent, /search take ``?ur_number=``); the note ID
+    from note routes such as /api/note/id/{id}. Neither is stored as-is: the
+    UR number is pseudonymised into subject_ref and both only feed the
+    department lookup in the audit INSERT.
+    """
+    ur_number = path_params.get("ur_number") or query_params.get("ur_number") or None
+    note_id = None
+    if template.startswith(_NOTE_ROUTE_PREFIX):
+        for name in _NOTE_ID_PARAMS:
+            value = str(path_params.get(name, ""))
+            if value.isdigit():
+                note_id = int(value)
+                break
+    return ur_number, note_id
+
+
 class AuditMiddleware(BaseHTTPMiddleware):
     """Record every API request to the audit_log table.
 
     Runs after TrustedProxy (so ``client_ip`` is populated) and wraps the auth
     middlewares, so authenticated requests, auth denials, and rate-limited
     responses are all recorded. Stores the route template (not the raw path)
-    plus an HMAC pseudonym of any patient/note ID (``subject_ref``) — never
-    raw identifiers, bodies or PHI content. Audit failures never propagate:
+    plus an HMAC pseudonym of any patient/note ID (``subject_ref``) and the
+    department of the actor's assignment to that patient — never raw
+    identifiers, bodies or PHI content. Audit failures never propagate:
     logging is best-effort.
     """
 
@@ -668,6 +714,13 @@ class AuditMiddleware(BaseHTTPMiddleware):
             # Store the route template (e.g. /api/note/id/{id}), never the raw
             # path; keep accountability via a keyed pseudonym of the subject ID.
             template, path_params = _route_info(request)
+            ur_number, note_id = _audit_patient(template, path_params, request.query_params)
+            # Endpoints whose subject is in the body (e.g. PUT /api/note/assignment)
+            # hand it over via request.state.audit_context.
+            context = getattr(request.state, "audit_context", None) or {}
+            ur_number = context.get("ur_number") or ur_number
+            if ur_number and "ur_number" not in path_params:
+                path_params["ur_number"] = ur_number
             enqueue_event(
                 method=request.method,
                 path=template,
@@ -676,6 +729,10 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 client_ip=getattr(request.state, "client_ip", None),
                 duration_ms=int((time.monotonic() - start) * 1000),
                 subject_ref=subject_ref(path_params),
+                ur_number=ur_number,
+                note_id=note_id,
+                department=context.get("department"),
+                target_clinician_id=context.get("clinician_id"),
             )
 
         start = time.monotonic()

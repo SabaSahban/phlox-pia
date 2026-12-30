@@ -6,6 +6,13 @@ path column holds the route template (e.g. /api/note/id/{id}) and patient/note
 IDs are kept only as a keyed HMAC pseudonym in ``subject_ref``. Request bodies
 and note content are never stored.
 
+``department`` records which department the actor was acting for: it is
+copied, at write time, from the actor's patient_assignments row for the
+patient the request touched. The patient's UR number / note ID are used only
+for that lookup inside the INSERT and are never stored. For an assignment
+change the endpoint supplies the granted department and the clinician who
+gains access (``target_clinician_id``) instead.
+
 Per-request middleware events go through a small batch queue.
 """
 
@@ -71,6 +78,27 @@ _AUDIT_QUEUE_MAX = 2000
 _AUDIT_FLUSH_DELAY = 0.5
 
 _audit_queue: deque = deque(maxlen=_AUDIT_QUEUE_MAX)
+
+# Shared by the batch writers and log_event. :ur_number / :note_id only feed
+# the department lookup; neither is a column, so raw IDs are never stored.
+# An explicit :department (assignment changes) wins over the lookup. Admins
+# and the desktop user have no assignment, so otherwise department stays NULL.
+_INSERT_SQL = """
+    INSERT INTO audit_log
+        (actor, method, path, status, client_ip, duration_ms, subject_ref, department,
+         target_clinician_id)
+    VALUES (:actor, :method, :path, :status, :client_ip, :duration_ms, :subject_ref,
+            COALESCE(
+                :department,
+                (SELECT pa.department
+                   FROM patient_assignments pa
+                   JOIN users u ON u.id = pa.clinician_id
+                  WHERE u.username = :actor
+                    AND pa.ur_number = COALESCE(
+                            :ur_number,
+                            (SELECT e.ur_number FROM encounters e WHERE e.id = :note_id)))),
+            :target_clinician_id)
+"""
 _batch_lock = threading.Lock()  # one batch writer at a time
 _state_lock = threading.Lock()  # guards the pending flush handle
 _flush_handle: asyncio.TimerHandle | None = None
@@ -86,8 +114,16 @@ def enqueue_event(
     client_ip: str | None = None,
     duration_ms: int | None = None,
     subject_ref: str | None = None,
+    ur_number: str | None = None,
+    note_id: int | None = None,
+    department: str | None = None,
+    target_clinician_id: int | None = None,
 ) -> None:
     """Queue one audit row for the next batch flush. Never touches the DB.
+
+    ``ur_number`` / ``note_id`` identify the patient for the department lookup
+    and are held only in this in-memory queue, never written. ``department``
+    and ``target_clinician_id`` are set only for assignment changes.
 
     Must be called from the event loop (the audit middleware's dispatch);
     the flush itself runs on the default executor.
@@ -112,6 +148,10 @@ def enqueue_event(
             "client_ip": client_ip,
             "duration_ms": duration_ms,
             "subject_ref": subject_ref,
+            "ur_number": ur_number,
+            "note_id": note_id,
+            "department": department,
+            "target_clinician_id": target_clinician_id,
         }
     )
     _schedule_flush()
@@ -152,15 +192,7 @@ def _drain_and_write_batch() -> None:
         _dropped_batches = 0
         try:
             with get_db().transaction() as cursor:
-                cursor.executemany(
-                    """
-                    INSERT INTO audit_log
-                        (actor, method, path, status, client_ip, duration_ms, subject_ref)
-                    VALUES (:actor, :method, :path, :status, :client_ip, :duration_ms,
-                            :subject_ref)
-                    """,
-                    rows,
-                )
+                cursor.executemany(_INSERT_SQL, rows)
         except Exception as e:  # pragma: no cover - audit must never break the request
             logger.warning("audit batch flush failed (%d events dropped): %s", len(rows), e)
 
@@ -176,15 +208,7 @@ def flush_events_sync() -> int:
             return 0
         try:
             with get_db().transaction() as cursor:
-                cursor.executemany(
-                    """
-                    INSERT INTO audit_log
-                        (actor, method, path, status, client_ip, duration_ms, subject_ref)
-                    VALUES (:actor, :method, :path, :status, :client_ip, :duration_ms,
-                            :subject_ref)
-                    """,
-                    rows,
-                )
+                cursor.executemany(_INSERT_SQL, rows)
         except Exception as e:  # pragma: no cover
             logger.warning("audit flush_events_sync failed (%d events dropped): %s", len(rows), e)
             return 0
@@ -200,6 +224,10 @@ def log_event(
     client_ip: str | None = None,
     duration_ms: int | None = None,
     subject_ref: str | None = None,
+    ur_number: str | None = None,
+    note_id: int | None = None,
+    department: str | None = None,
+    target_clinician_id: int | None = None,
 ) -> None:
     """Insert one audit row. Never raises — audit failure must not fail the request.
 
@@ -210,12 +238,20 @@ def log_event(
     try:
         with get_db().transaction() as cursor:
             cursor.execute(
-                """
-                INSERT INTO audit_log
-                    (actor, method, path, status, client_ip, duration_ms, subject_ref)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (actor, method, path, status, client_ip, duration_ms, subject_ref),
+                _INSERT_SQL,
+                {
+                    "actor": actor,
+                    "method": method,
+                    "path": path,
+                    "status": status,
+                    "client_ip": client_ip,
+                    "duration_ms": duration_ms,
+                    "subject_ref": subject_ref,
+                    "ur_number": ur_number,
+                    "note_id": note_id,
+                    "department": department,
+                    "target_clinician_id": target_clinician_id,
+                },
             )
     except Exception as e:  # pragma: no cover - audit must never break the request
         logger.warning("audit log_event failed: %s", e)
@@ -244,7 +280,7 @@ def get_events(
             cursor.execute(
                 f"""
                 SELECT id, timestamp, actor, method, path, status, client_ip, duration_ms,
-                       subject_ref
+                       subject_ref, department, target_clinician_id
                 FROM audit_log {clause}
                 ORDER BY timestamp DESC, id DESC
                 LIMIT ? OFFSET ?

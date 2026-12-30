@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 
-from fastapi import APIRouter, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Request
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -58,8 +58,16 @@ _adaptive_refinement_running = False
 
 
 @router.put("/assignment", status_code=204)
-def set_patient_assignment(request: PatientAssignment):
+def set_patient_assignment(request: PatientAssignment, http_request: Request):
     """Admin records a patient–clinician assignment from the hospital's schedule."""
+    # The IDs are in the body, which AuditMiddleware never reads: hand them over
+    # so the grant is audited (patient as HMAC subject_ref, never raw). Set before
+    # the call so refused attempts (403/404) are attributed too.
+    http_request.state.audit_context = {
+        "ur_number": request.ur_number,
+        "clinician_id": request.clinician_id,
+        "department": request.department,
+    }
     assign_patient(request.ur_number, request.clinician_id, request.department)
 
 
