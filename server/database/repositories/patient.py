@@ -7,22 +7,40 @@ from server.database.core.connection import get_db
 from server.utils.current_user import current_user_id, get_current_user
 
 
-def require_profile_access(cursor, ur_number: str) -> None:
-    """Permit the creator, an established treating clinician, or an admin.
+def assign_patient(ur_number: str, clinician_id: int, department: str) -> None:
+    """Record a verified appointment's clinician, including before the first visit."""
+    user = get_current_user()
+    if user is None or not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin role required")
+    with get_db().transaction() as cursor:
+        cursor.execute(
+            "SELECT 1 FROM users WHERE id = ? AND role = 'clinician' AND disabled = 0",
+            (clinician_id,),
+        )
+        if cursor.fetchone() is None:
+            raise HTTPException(status_code=404, detail="Clinician not found")
+        cursor.execute(
+            """INSERT INTO patient_profiles (ur_number, created_by) VALUES (?, ?)
+               ON CONFLICT(ur_number) DO NOTHING""",
+            (ur_number, user.id),
+        )
+        cursor.execute(
+            """INSERT INTO patient_assignments (ur_number, clinician_id, department, assigned_by)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(ur_number, clinician_id) DO UPDATE SET
+                   department = excluded.department, assigned_by = excluded.assigned_by,
+                   assigned_at = CURRENT_TIMESTAMP""",
+            (ur_number, clinician_id, department, user.id),
+        )
 
-    A new profile is permitted and stamped by the write below. Existing
-    associations come from encounters; guessing a UR must not create one.
-    Call inside the write transaction to keep authorization and mutation atomic.
-    """
+
+def require_profile_access(cursor, ur_number: str) -> None:
+    """Every clinician needs an assignment, even for the first visit."""
     user = get_current_user()
     if user is None or user.is_admin:
         return
-    cursor.execute("SELECT created_by FROM patient_profiles WHERE ur_number = ?", (ur_number,))
-    row = cursor.fetchone()
-    if row is None or row["created_by"] == user.id:
-        return
     cursor.execute(
-        "SELECT 1 FROM encounters WHERE ur_number = ? AND created_by = ? LIMIT 1",
+        "SELECT 1 FROM patient_assignments WHERE ur_number = ? AND clinician_id = ?",
         (ur_number, user.id),
     )
     if cursor.fetchone() is None:
@@ -62,7 +80,7 @@ def _upsert_profile_with_cursor(cursor, profile: dict[str, Any | None]) -> None:
     if not ur_number:
         return
     require_profile_access(cursor, ur_number)
-    # Record the profile creator without changing ownership on updates.
+    # Keep created_by as provenance only. It never grants access.
     cursor.execute(
         """
         INSERT INTO patient_profiles

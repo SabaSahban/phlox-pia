@@ -39,17 +39,30 @@ def get_unique_primary_conditions():
         return []
 
 
+def _profile_scope() -> tuple[str, list[Any]]:
+    """Scope profile lookups independently of the clinician's own visit history."""
+    _, params = scoped("clinician_id")
+    if not params:
+        return "", []
+    return (
+        " AND EXISTS (SELECT 1 FROM patient_assignments a "
+        "WHERE a.ur_number = p.ur_number AND a.clinician_id = ?)",
+        params,
+    )
+
+
 def _encounter_row_to_candidate(row) -> dict[str, Any] | None:
     """Build a search-candidate dict from a joined patient_profiles + encounters row"""
     template_key = row["template_key"]
-    if not get_template_by_key(template_key):
-        return None
-
-    persistent_fields = get_persistent_fields(template_key)
-    template_data = json.loads(row["template_data"]) if row["template_data"] else {}
-    persistent_data = {
-        field.field_key: template_data.get(field.field_key) for field in persistent_fields
-    }
+    persistent_data = {}
+    if row["id"] is not None:
+        if not get_template_by_key(template_key):
+            return None
+        persistent_fields = get_persistent_fields(template_key)
+        template_data = json.loads(row["template_data"]) if row["template_data"] else {}
+        persistent_data = {
+            field.field_key: template_data.get(field.field_key) for field in persistent_fields
+        }
 
     first_name = row["first_name"]
     last_name = row["last_name"]
@@ -79,8 +92,9 @@ def search_patients(query: str) -> list[dict[str, Any]]:
         return []
     like = f"%{query}%"
     try:
-        # Scope the "latest encounter" subquery
+        # A newly assigned clinician sees demographics but no other clinician's visit.
         scope_sql, scope_params = scoped("created_by")
+        access_sql, access_params = _profile_scope()
         with get_db().read() as cursor:
             cursor.execute(
                 f"""
@@ -88,7 +102,7 @@ def search_patients(query: str) -> list[dict[str, Any]]:
                        p.address, p.phone,
                        e.id, e.encounter_date, e.template_key, e.template_data
                 FROM patient_profiles p
-                JOIN encounters e ON e.id = (
+                LEFT JOIN encounters e ON e.id = (
                     SELECT id FROM encounters
                     WHERE ur_number = p.ur_number{scope_sql}
                     ORDER BY encounter_date DESC, id DESC
@@ -97,10 +111,11 @@ def search_patients(query: str) -> list[dict[str, Any]]:
                 WHERE (p.ur_number = ?
                     OR p.first_name LIKE ?
                     OR p.last_name LIKE ?)
+                {access_sql}
                 ORDER BY (p.last_name LIKE ?) DESC, p.last_name, p.first_name
                 LIMIT 20
                 """,
-                (*scope_params, query, like, like, like),
+                (*scope_params, query, like, like, *access_params, like),
             )
             rows = cursor.fetchall()
 
@@ -188,17 +203,7 @@ def search_patients_aggregate(
 def get_patient_name_index() -> list[dict[str, Any]]:
     """Return name/UR candidates only for profiles the user can access."""
     try:
-        _, scope_params = scoped("created_by")
-        access_sql = ""
-        params = []
-        # Include profiles created by the clinician or linked through an encounter.
-        if scope_params:
-            uid = scope_params[0]
-            access_sql = (
-                " AND (p.created_by = ? OR EXISTS (SELECT 1 FROM encounters e "
-                "WHERE e.ur_number = p.ur_number AND e.created_by = ?))"
-            )
-            params = [uid, uid]
+        access_sql, params = _profile_scope()
         with get_db().read() as cursor:
             cursor.execute(
                 f"""

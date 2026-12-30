@@ -17,6 +17,16 @@ export const buildEncounterFromCandidate = async (
     selectedDate,
     onSummary,
 ) => {
+    // First visit for this clinician. There is no previous note to load.
+    if (candidate.id == null) {
+        return {
+            ...candidate,
+            id: null,
+            encounter_date: selectedDate,
+            template_data: {},
+            isNewEncounter: true,
+        };
+    }
     let fullTemplateData = candidate.template_data || {};
     try {
         const fullPatient = await patientApi.fetchPatientDetails(candidate.id);

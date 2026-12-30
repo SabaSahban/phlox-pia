@@ -25,6 +25,7 @@ from server.database.repositories.jobs import (
     update_patient_jobs_list,
 )
 from server.database.repositories.patient import (
+    assign_patient,
     get_scribe_consent,
     set_scribe_consent,
 )
@@ -43,6 +44,7 @@ from server.schemas.patient import (
     JobExtractionRequest,
     JobsListUpdate,
     Patient,
+    PatientAssignment,
     SavePatientRequest,
     ScribeConsentRequest,
 )
@@ -53,6 +55,12 @@ router = APIRouter()
 # Lock to prevent concurrent adaptive refinement operations
 _adaptive_refinement_lock = asyncio.Lock()
 _adaptive_refinement_running = False
+
+
+@router.put("/assignment", status_code=204)
+def set_patient_assignment(request: PatientAssignment):
+    """Admin records a patient–clinician assignment from the hospital's schedule."""
+    assign_patient(request.ur_number, request.clinician_id, request.department)
 
 
 @router.get("/consent")
