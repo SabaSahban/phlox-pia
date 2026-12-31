@@ -17,8 +17,11 @@ import re
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 
 _BEARER = re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
-_MRN = re.compile(r"\bMRN\s*[:#]?\s*\d+\b", re.IGNORECASE)
-_UR = re.compile(r"\bUR\s*[:#]?\s*[A-Z]?\d{4,}[A-Z]?\b", re.IGNORECASE)
+# Optional label between the prefix and the number: "UR number: 123",
+# "UR No. 123", "ur_number=123", "MRN num 123".
+_ID_LABEL = r"(?:[\s_-]*(?:number|num|no\.?|nr\.?))?"
+_MRN = re.compile(rf"\bMRN{_ID_LABEL}\s*[:#=]?\s*\d+\b", re.IGNORECASE)
+_UR = re.compile(rf"\bUR{_ID_LABEL}\s*[:#=]?\s*[A-Z]?\d{{4,}}[A-Z]?\b", re.IGNORECASE)
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _API_PATH = re.compile(r"/api/[^\s'\"<>]*")
 _ID_SEGMENT = re.compile(rf"/(?:\d+|{_UUID})(?=/|$)")
